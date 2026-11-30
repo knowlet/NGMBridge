@@ -534,14 +534,39 @@ recover_orphaned_backup() {
     if [[ "${#restore_dirs[@]}" -eq 1 ]]; then
         chosen="${restore_dirs[0]}"
         previous="$chosen/previous.app"
-        if rename_noreplace "$previous" "$DEST"; then
-            printf 'Restored an interrupted installation to: %s\n' "$DEST" >&2
+        if ! rename_noreplace "$previous" "$DEST"; then
+            printf 'Could not restore the previous installation at %s.\n' "$previous" >&2
+            printf 'The destination is occupied: %s\n' "$DEST" >&2
+            shopt -u nullglob
+            return 1
         fi
+        printf 'Restored an interrupted installation to: %s\n' "$DEST" >&2
         if [[ ! -e "$previous" && ! -L "$previous" ]]; then
             rm -rf "$chosen" || true
         fi
     fi
     shopt -u nullglob
+}
+
+# The flag check does not show that this volume accepts the rename. Prove it
+# with disposable directories next to the installed app before moving that app.
+prove_exclusive_rename() {
+    local src=""
+    local dest=""
+    src="$(mktemp -d "$HOME/Applications/.NGMBridge-rename-probe.XXXXXX")" || return 1
+    dest="$HOME/Applications/.NGMBridge-rename-probe-dst.$$"
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        rm -rf "$src"
+        return 1
+    fi
+    printf 'probe\n' > "$src/marker"
+    if rename_noreplace "$src" "$dest"; then
+        rm -rf "$dest"
+        return 0
+    fi
+    rm -rf "$src" "$dest"
+    printf 'Exclusive rename failed on %s.\n' "$HOME/Applications" >&2
+    return 1
 }
 
 # Publish src at dest. mv treats an existing directory as a container, nests
@@ -650,6 +675,9 @@ remove_incoming() {
 # unlock. Safe to run again; the second call does not move the app twice.
 cleanup() {
     status=$?
+    # A signal here used to re-enter cleanup and exit before rollback and
+    # lock release. Ignore those signals until this call finishes.
+    trap '' HUP INT TERM
     if [[ "$CLEANED" == 1 ]]; then
         return "$status"
     fi
@@ -693,7 +721,7 @@ trap 'handle_signal 143' TERM
 trap cleanup EXIT
 acquire_lock || exit $?
 require_lock
-recover_orphaned_backup
+recover_orphaned_backup || exit $?
 require_lock
 APP="$(bash "$ROOT/Scripts/build-app.sh")"
 require_lock
@@ -702,6 +730,7 @@ require_lock
 if ! exclusive_rename_available; then
     prepare_renamer || exit $?
 fi
+prove_exclusive_rename || exit $?
 require_lock
 # Finish copying before removing a working installation. Keep staging on the
 # destination filesystem so the final move does not copy the bundle again.

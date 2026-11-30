@@ -253,6 +253,7 @@ for arg in "$@"; do
 done
 if [[ "$source_path" == *'/previous.app' && "$target_path" == "$DEST" ]]; then
     mkdir -p "$DEST"
+    printf 'user file\n' > "$DEST/user-marker"
     printf 'hit\n' > "$FIXTURE_RESTORE_HIT"
 fi
 exec /bin/mv "$@"
@@ -260,13 +261,14 @@ STUB
 chmod +x "$FIXTURE_ROOT/bin/mv"
 keep_status=0
 bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/keep.stdout" 2> "$TEMP/keep.stderr" || keep_status=$?
-[[ "$keep_status" -eq 0 ]]
-[[ "$(cat "$TEMP/keep.stdout")" == "Installed: $DEST" ]]
+[[ "$keep_status" -ne 0 ]]
+[[ ! -s "$TEMP/keep.stdout" ]]
 [[ -s "$FIXTURE_RESTORE_HIT" ]]
+[[ "$(cat "$DEST/user-marker")" == "user file" ]]
 [[ -f "$HOME/Applications/.NGMBridge-install.orphan/previous.app/preserve-marker" ]]
 [[ "$(cat "$HOME/Applications/.NGMBridge-install.orphan/previous.app/preserve-marker")" == "keep-backup" ]]
-[[ ! -e "$DEST/previous.app" ]]
-[[ -f "$DEST/Contents/MacOS/NGMBridge" ]]
+grep -Fq "Could not restore the previous installation at $HOME/Applications/.NGMBridge-install.orphan/previous.app." "$TEMP/keep.stderr"
+grep -Fq "The destination is occupied: $DEST" "$TEMP/keep.stderr"
 printf 'PASS: a destination that appears before restore does not swallow the backup\n'
 
 rm -f "$FIXTURE_ROOT/bin/mv"
@@ -1004,3 +1006,75 @@ rm -f "$FIXTURE_ROOT/bin/mv" "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
 [[ -z "$(find "$HOME/Applications" -path '*/previous.app/preserve-marker' -print)" ]]
 [[ ! -s "$TEMP/early.stdout" ]]
 printf 'PASS: helper compilation finishes before the installed app is moved aside\n'
+
+rm -rf "$DEST"
+mkdir -p "$DEST"
+printf 'working app\n' > "$DEST/preserve-marker"
+rm -f "$FIXTURE_OPEN_LOG"
+cat > "$FIXTURE_ROOT/bin/mv" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+for arg in "$@"; do
+    case "$arg" in
+        -nT|-T)
+            printf 'mv: illegal option -- T\n' >&2
+            exit 1
+            ;;
+    esac
+done
+exec /bin/mv "$@"
+STUB
+cat > "$FIXTURE_ROOT/bin/clang" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+out=""
+prev=""
+for arg in "$@"; do
+    if [[ "$prev" == "-o" ]]; then
+        out="$arg"
+    fi
+    prev="$arg"
+done
+printf '#!/bin/bash\nprintf "rename: Operation not supported\\n" >&2\nexit 1\n' > "$out"
+chmod +x "$out"
+STUB
+cp "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
+chmod +x "$FIXTURE_ROOT/bin/mv" "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
+volume_status=0
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/volume.stdout" 2> "$TEMP/volume.stderr" || volume_status=$?
+[[ "$volume_status" -ne 0 ]]
+[[ ! -s "$TEMP/volume.stdout" ]]
+[[ "$(cat "$DEST/preserve-marker")" == "working app" ]]
+[[ -z "$(find "$HOME/Applications" -path '*/previous.app/preserve-marker' -print)" ]]
+grep -Fq "Exclusive rename failed on $HOME/Applications." "$TEMP/volume.stderr"
+rm -f "$FIXTURE_ROOT/bin/mv" "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
+printf 'PASS: exclusive rename is proven on the destination volume before the app is moved\n'
+
+rm -rf "$DEST"
+mkdir -p "$DEST"
+printf 'original\n' > "$DEST/preserve-marker"
+rm -f "$FIXTURE_OPEN_LOG"
+cat > "$FIXTURE_ROOT/bin/mv" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+if [[ "${1:-}" == "$DEST" && "${2:-}" == *'.NGMBridge-displaced.'* ]]; then
+    /bin/mv "$@"
+    kill -TERM "$PPID"
+    exit 0
+fi
+if [[ "${1:-}" == "-nT" || "${1:-}" == "-n" ]] && [[ "${2:-}" == *'/.NGMBridge-install.incoming.'*'/NGMBridge.app' && "${3:-}" == "$DEST" ]]; then
+    mkdir -p "$DEST"
+    printf 'competitor\n' > "$DEST/user-marker"
+    exit 1
+fi
+exec /bin/mv "$@"
+STUB
+chmod +x "$FIXTURE_ROOT/bin/mv"
+signal_cleanup_status=0
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/signal-cleanup.stdout" 2> "$TEMP/signal-cleanup.stderr" || signal_cleanup_status=$?
+[[ "$signal_cleanup_status" -ne 143 ]]
+[[ ! -s "$TEMP/signal-cleanup.stdout" ]]
+[[ "$(cat "$DEST/preserve-marker")" == "original" ]]
+[[ ! -e "$HOME/Applications/.NGMBridge-install.lock" ]]
+rm -f "$FIXTURE_ROOT/bin/mv"
+printf 'PASS: cleanup finishes rollback and releases the lock when interrupted\n'
