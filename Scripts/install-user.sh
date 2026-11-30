@@ -77,6 +77,13 @@ legacy_owner_class() {
                 LEGACY_CLASS="alive"
                 return 0
             fi
+            # lstart includes the owner's timezone, so a waiter in another TZ
+            # sees a different string for the same live installer.
+            cmd="$(LC_ALL=C ps -p "$pid" -o command= 2>/dev/null || true)"
+            if [[ "$cmd" == *install-user.sh* ]]; then
+                LEGACY_CLASS="alive"
+                return 0
+            fi
             LEGACY_CLASS="stale"
             return 0
         fi
@@ -238,13 +245,12 @@ acquire_lock() {
             if legacy_snapshot_changed "$legacy"; then
                 continue
             fi
-            rm -rf "$legacy" || true
-            if [[ -L "$legacy" || -d "$legacy" ]]; then
-                printf 'Could not remove a stale legacy install lock: %s\n' "$legacy" >&2
-                release_lock
-                return 1
-            fi
-            continue
+            # An older installer reclaims this path without flock. Removing it
+            # after the check can delete the lock that installer just took.
+            printf 'A previous installer left %s.\n' "$legacy" >&2
+            printf 'Stop every NGMBridge installer, remove that path, and run this installer again.\n' >&2
+            release_flock_only
+            return 1
         fi
         init_waits=0
         if publish_legacy_lock "$legacy"; then
@@ -282,6 +288,7 @@ release_lock() {
 # GNU mv -nT does this. macOS mv has no -T and mv -n still nests into a directory.
 RENAMER=""
 RENAME_SOURCE=""
+RENAME_PARTIAL=""
 rename_noreplace() {
     local src="$1"
     local dest="$2"
@@ -327,24 +334,37 @@ c_source_temp() {
     mktemp "${TMPDIR:-/tmp}/ngmbridge-rename.XXXXXX"
 }
 
-rename_noreplace_fallback() {
-    local src="$1"
-    local dest="$2"
+exclusive_rename_available() {
+    local err=""
+    err="$(mv -nT "${TMPDIR:-/tmp}/ngmbridge-absent.$$.a" "${TMPDIR:-/tmp}/ngmbridge-absent.$$.b" 2>&1)" || true
+    case "$err" in
+        *illegal\ option*|*invalid\ option*|*unrecognized\ option*)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+prepare_renamer() {
     local compiler=""
     local source=""
-    if [[ -z "$RENAMER" ]]; then
-        compiler="$(command -v clang || true)"
-        if [[ -z "$compiler" ]]; then
-            compiler="$(command -v cc || true)"
-        fi
-        if [[ -z "$compiler" ]]; then
-            printf 'Cannot rename exclusively without mv -T or a C compiler.\n' >&2
-            return 1
-        fi
-        RENAMER="$(mktemp "${TMPDIR:-/tmp}/ngmbridge-rename.XXXXXX")"
-        RENAME_SOURCE="$(c_source_temp)" || return 1
-        source="$RENAME_SOURCE"
-        cat > "$source" <<'EOF'
+    local out=""
+    if [[ -n "$RENAMER" && -x "$RENAMER" ]]; then
+        return 0
+    fi
+    compiler="$(command -v clang || true)"
+    if [[ -z "$compiler" ]]; then
+        compiler="$(command -v cc || true)"
+    fi
+    if [[ -z "$compiler" ]]; then
+        printf 'Cannot rename exclusively without mv -T or a C compiler.\n' >&2
+        return 1
+    fi
+    out="$(mktemp "${TMPDIR:-/tmp}/ngmbridge-rename.XXXXXX")" || return 1
+    RENAME_PARTIAL="$out"
+    RENAME_SOURCE="$(c_source_temp)" || { rm -f "$out"; RENAME_PARTIAL=""; return 1; }
+    source="$RENAME_SOURCE"
+    cat > "$source" <<'EOF'
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -376,15 +396,30 @@ int main(int argc, char **argv) {
 }
 EOF
         # Apple clang treats a suffixless file as a linker input. -x c forces C.
-        if ! "$compiler" -x c -O2 -o "$RENAMER" "$source"; then
-            rm -f "$RENAME_SOURCE" "$RENAMER"
+        # RENAMER is set only after the binary is executable. Cleanup must not
+        # try to run an unfinished compiler output.
+        if ! "$compiler" -x c -O2 -o "$out" "$source"; then
+            rm -f "$RENAME_SOURCE" "$out"
             RENAME_SOURCE=""
-            RENAMER=""
+            RENAME_PARTIAL=""
             return 1
         fi
         rm -f "$RENAME_SOURCE"
         RENAME_SOURCE=""
-    fi
+        if [[ ! -x "$out" ]]; then
+            rm -f "$out"
+            RENAME_PARTIAL=""
+            return 1
+        fi
+        RENAME_PARTIAL=""
+        RENAMER="$out"
+        return 0
+}
+
+rename_noreplace_fallback() {
+    local src="$1"
+    local dest="$2"
+    prepare_renamer || return 1
     "$RENAMER" "$src" "$dest"
 }
 
@@ -453,6 +488,9 @@ recover_orphaned_backup() {
     local base=""
     local previous=""
     local verified=0
+    local chosen=""
+    local -a restore_dirs
+    restore_dirs=()
     shopt -s nullglob
     for dir in "$HOME/Applications"/.NGMBridge-install.*; do
         # A symlink can point at a directory outside Applications. Never follow it.
@@ -475,15 +513,34 @@ recover_orphaned_backup() {
             fi
         fi
         previous="$dir/previous.app"
-        if [[ "$verified" == 1 && ! -e "$DEST" && ! -L "$DEST" && ( -e "$previous" || -L "$previous" ) ]]; then
-            if rename_noreplace "$previous" "$DEST"; then
-                printf 'Restored an interrupted installation to: %s\n' "$DEST" >&2
+        if [[ "$verified" == 1 && ( -e "$previous" || -L "$previous" ) ]]; then
+            if [[ ! -e "$DEST" && ! -L "$DEST" ]]; then
+                restore_dirs[${#restore_dirs[@]}]="$dir"
             fi
+            continue
         fi
         if [[ "$verified" == 1 && ! -e "$previous" && ! -L "$previous" ]]; then
             rm -rf "$dir" || true
         fi
     done
+    if [[ "${#restore_dirs[@]}" -gt 1 ]]; then
+        printf 'Multiple previous installations were found. Recovery cannot tell which is newer:\n' >&2
+        for chosen in "${restore_dirs[@]}"; do
+            printf '%s\n' "$chosen/previous.app" >&2
+        done
+        shopt -u nullglob
+        return 0
+    fi
+    if [[ "${#restore_dirs[@]}" -eq 1 ]]; then
+        chosen="${restore_dirs[0]}"
+        previous="$chosen/previous.app"
+        if rename_noreplace "$previous" "$DEST"; then
+            printf 'Restored an interrupted installation to: %s\n' "$DEST" >&2
+        fi
+        if [[ ! -e "$previous" && ! -L "$previous" ]]; then
+            rm -rf "$chosen" || true
+        fi
+    fi
     shopt -u nullglob
 }
 
@@ -611,6 +668,10 @@ cleanup() {
         rm -f "$RENAME_SOURCE" || true
         RENAME_SOURCE=""
     fi
+    if [[ -n "$RENAME_PARTIAL" ]]; then
+        rm -f "$RENAME_PARTIAL" || true
+        RENAME_PARTIAL=""
+    fi
     if [[ -n "$RENAMER" ]]; then
         rm -f "$RENAMER" || true
         RENAMER=""
@@ -635,6 +696,12 @@ require_lock
 recover_orphaned_backup
 require_lock
 APP="$(bash "$ROOT/Scripts/build-app.sh")"
+require_lock
+# Compile before moving the installed app. An interrupt during compilation
+# must not roll back through an unfinished helper.
+if ! exclusive_rename_available; then
+    prepare_renamer || exit $?
+fi
 require_lock
 # Finish copying before removing a working installation. Keep staging on the
 # destination filesystem so the final move does not copy the bundle again.

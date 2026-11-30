@@ -102,32 +102,32 @@ while kill -0 "$dead" 2>/dev/null; do
     fi
 done
 ln -s "$dead" "$HOME/Applications/.NGMBridge-install.lock"
-bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/stale.stdout" 2> "$TEMP/stale.stderr"
-[[ "$(cat "$TEMP/stale.stdout")" == "Installed: $DEST" ]]
-[[ -f "$DEST/Contents/MacOS/NGMBridge" ]]
-[[ ! -e "$HOME/Applications/.NGMBridge-install.lock" ]]
-[[ -z "$(find "$HOME/Applications" -name '.NGMBridge-install.*' -print)" ]]
-printf 'PASS: a dead installer lock does not block a later install\n'
+stale_status=0
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/stale.stdout" 2> "$TEMP/stale.stderr" || stale_status=$?
+[[ "$stale_status" -ne 0 ]]
+[[ ! -s "$TEMP/stale.stdout" ]]
+[[ ! -e "$DEST" ]]
+[[ -L "$HOME/Applications/.NGMBridge-install.lock" ]]
+[[ "$(readlink "$HOME/Applications/.NGMBridge-install.lock")" == "$dead" ]]
+grep -Fq "A previous installer left $HOME/Applications/.NGMBridge-install.lock" "$TEMP/stale.stderr"
+grep -Fq "Stop every NGMBridge installer, remove that path, and run this installer again." "$TEMP/stale.stderr"
+rm -f "$HOME/Applications/.NGMBridge-install.lock"
+printf 'PASS: a stale legacy lock is left in place\n'
 
 rm -rf "$DEST" "$HOME/Applications/.NGMBridge-install.lock"
 mkdir -p "$HOME/Applications/.NGMBridge-install.lock"
 printf '%s\n' "$$" > "$HOME/Applications/.NGMBridge-install.lock/pid"
 printf '%s\n' "stale-start-token" > "$HOME/Applications/.NGMBridge-install.lock/started"
-bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/reuse.stdout" 2> "$TEMP/reuse.stderr" &
-pid_a=$!
 reuse_status=0
-wait_pid "$pid_a" || reuse_status=$?
-pid_a=""
-if [[ "$reuse_status" -ne 0 ]]; then
-    printf 'reused pid lock was not reclaimed\n' >&2
-    cat "$TEMP/reuse.stdout" >&2 || true
-    cat "$TEMP/reuse.stderr" >&2 || true
-    exit 1
-fi
-[[ "$(cat "$TEMP/reuse.stdout")" == "Installed: $DEST" ]]
-[[ -f "$DEST/Contents/MacOS/NGMBridge" ]]
-[[ ! -e "$HOME/Applications/.NGMBridge-install.lock" ]]
-printf 'PASS: a live pid with a different start time does not hold the lock\n'
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/reuse.stdout" 2> "$TEMP/reuse.stderr" || reuse_status=$?
+[[ "$reuse_status" -ne 0 ]]
+[[ ! -s "$TEMP/reuse.stdout" ]]
+[[ ! -e "$DEST" ]]
+[[ "$(cat "$HOME/Applications/.NGMBridge-install.lock/pid")" == "$$" ]]
+[[ "$(cat "$HOME/Applications/.NGMBridge-install.lock/started")" == "stale-start-token" ]]
+grep -Fq "Stop every NGMBridge installer, remove that path, and run this installer again." "$TEMP/reuse.stderr"
+rm -rf "$HOME/Applications/.NGMBridge-install.lock"
+printf 'PASS: a stale directory lock is left in place\n'
 
 rm -rf "$DEST"
 rm -f "$FIXTURE_OPEN_LOG"
@@ -428,13 +428,17 @@ done
 [[ "$seen_owner" == 1 ]]
 kill "$owner_pid" 2>/dev/null || true
 wait "$owner_pid" 2>/dev/null || true
+dead_owner="$owner_pid"
 owner_pid=""
 legacy_status=0
 wait_pid "$pid_a" || legacy_status=$?
 pid_a=""
-[[ "$legacy_status" -eq 0 ]]
-[[ ! -e "$HOME/Applications/.NGMBridge-install.lock" ]]
-[[ "$(cat "$TEMP/legacy.stdout")" == "Installed: $DEST" ]]
+[[ "$legacy_status" -ne 0 ]]
+[[ ! -s "$TEMP/legacy.stdout" ]]
+[[ -L "$HOME/Applications/.NGMBridge-install.lock" ]]
+[[ "$(readlink "$HOME/Applications/.NGMBridge-install.lock")" == "$dead_owner" ]]
+grep -Fq "Stop every NGMBridge installer, remove that path, and run this installer again." "$TEMP/legacy.stderr"
+rm -f "$HOME/Applications/.NGMBridge-install.lock"
 printf 'PASS: a live legacy lock owner is not removed\n'
 
 compiler=""
@@ -502,9 +506,6 @@ exec /bin/cp "$@"
 STUB
 chmod +x "$FIXTURE_ROOT/bin/cp"
 rm -rf "$HOME/Applications/.NGMBridge-install.lock"
-mkdir -p "$HOME/Applications/.NGMBridge-install.lock"
-printf '1\n' > "$HOME/Applications/.NGMBridge-install.lock/pid"
-printf 'stale-before-flock\n' > "$HOME/Applications/.NGMBridge-install.lock/started"
 bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/a.stdout" 2> "$TEMP/a.stderr" &
 pid_a=$!
 reached=0
@@ -892,3 +893,114 @@ rm -f "$FIXTURE_ROOT/bin/mv" "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
 [[ -z "$(find "$compile_tmp" -name 'ngmbridge-rename*' -print)" ]]
 [[ ! -e "$compile_tmp/ngmbridge-rename.XXXXXX.c" ]]
 printf 'PASS: an interrupted rename compile removes its source file\n'
+
+holder="$TEMP/tz-holder/install-user.sh"
+mkdir -p "$TEMP/tz-holder"
+printf '#!/bin/bash\nsleep 30\n' > "$holder"
+chmod +x "$holder"
+bash "$holder" &
+owner_pid=$!
+rm -rf "$DEST" "$HOME/Applications/.NGMBridge-install.lock"
+mkdir -p "$HOME/Applications/.NGMBridge-install.lock"
+printf '%s\n' "$owner_pid" > "$HOME/Applications/.NGMBridge-install.lock/pid"
+printf 'timezone-mismatch\n' > "$HOME/Applications/.NGMBridge-install.lock/started"
+rm -f "$FIXTURE_OPEN_LOG"
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/tz.stdout" 2> "$TEMP/tz.stderr" &
+pid_a=$!
+ticks=0
+while [[ "$ticks" -lt 40 ]]; do
+    if [[ ! -d "$HOME/Applications/.NGMBridge-install.lock" || "$(cat "$HOME/Applications/.NGMBridge-install.lock/pid" 2>/dev/null || true)" != "$owner_pid" ]]; then
+        printf 'live installer lock was replaced after a mismatched start time\n' >&2
+        exit 1
+    fi
+    sleep 0.05
+    ticks=$((ticks + 1))
+done
+[[ "$(cat "$HOME/Applications/.NGMBridge-install.lock/started")" == "timezone-mismatch" ]]
+[[ ! -s "$TEMP/tz.stdout" ]]
+[[ ! -e "$DEST" ]]
+kill -TERM "$pid_a" 2>/dev/null || true
+if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -P "$pid_a" 2>/dev/null || true
+fi
+wait_pid "$pid_a" || true
+pid_a=""
+kill "$owner_pid" 2>/dev/null || true
+wait "$owner_pid" 2>/dev/null || true
+owner_pid=""
+rm -rf "$HOME/Applications/.NGMBridge-install.lock"
+printf 'PASS: a live installer lock is kept when its start time was recorded in another timezone\n'
+
+rm -rf "$DEST" \
+    "$HOME/Applications/.NGMBridge-install.aaaaaa" \
+    "$HOME/Applications/.NGMBridge-install.zzzzzz"
+mkdir -p "$HOME/Applications/.NGMBridge-install.aaaaaa/previous.app"
+mkdir -p "$HOME/Applications/.NGMBridge-install.zzzzzz/previous.app"
+printf 'older\n' > "$HOME/Applications/.NGMBridge-install.aaaaaa/previous.app/preserve-marker"
+printf 'newer\n' > "$HOME/Applications/.NGMBridge-install.zzzzzz/previous.app/preserve-marker"
+: > "$HOME/Applications/.NGMBridge-install.aaaaaa/.ngmbridge-installer"
+: > "$HOME/Applications/.NGMBridge-install.zzzzzz/.ngmbridge-installer"
+rm -f "$FIXTURE_OPEN_LOG"
+export FIXTURE_BUILD_STATUS=42
+many_status=0
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/many.stdout" 2> "$TEMP/many.stderr" || many_status=$?
+unset FIXTURE_BUILD_STATUS
+[[ "$many_status" -eq 42 ]]
+[[ ! -e "$DEST" ]]
+[[ "$(cat "$HOME/Applications/.NGMBridge-install.aaaaaa/previous.app/preserve-marker")" == "older" ]]
+[[ "$(cat "$HOME/Applications/.NGMBridge-install.zzzzzz/previous.app/preserve-marker")" == "newer" ]]
+grep -Fq "Multiple previous installations were found. Recovery cannot tell which is newer:" "$TEMP/many.stderr"
+grep -Fq "$HOME/Applications/.NGMBridge-install.aaaaaa/previous.app" "$TEMP/many.stderr"
+grep -Fq "$HOME/Applications/.NGMBridge-install.zzzzzz/previous.app" "$TEMP/many.stderr"
+rm -rf "$HOME/Applications/.NGMBridge-install.aaaaaa" "$HOME/Applications/.NGMBridge-install.zzzzzz"
+printf 'PASS: recovery reports every backup when it cannot tell which is newer\n'
+
+rm -rf "$DEST" "$HOME/Applications/.NGMBridge-install.orphan"
+mkdir -p "$DEST"
+printf 'still installed\n' > "$DEST/preserve-marker"
+compile_tmp="$TEMP/rename-before-move"
+mkdir -p "$compile_tmp"
+export COMPILE_GATE="$TEMP/compile-before.gate"
+rm -f "$COMPILE_GATE" "$FIXTURE_OPEN_LOG"
+cat > "$FIXTURE_ROOT/bin/mv" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+for arg in "$@"; do
+    case "$arg" in
+        -nT|-T)
+            printf 'mv: illegal option -- T\n' >&2
+            exit 1
+            ;;
+    esac
+done
+exec /bin/mv "$@"
+STUB
+cat > "$FIXTURE_ROOT/bin/clang" <<'STUB'
+#!/bin/bash
+printf 'compiling\n' > "$COMPILE_GATE"
+sleep 30
+STUB
+cp "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
+chmod +x "$FIXTURE_ROOT/bin/mv" "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
+TMPDIR="$compile_tmp" bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/early.stdout" 2> "$TEMP/early.stderr" &
+pid_a=$!
+ticks=0
+while [[ ! -s "$COMPILE_GATE" && "$ticks" -lt 100 ]]; do
+    if ! kill -0 "$pid_a" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+    ticks=$((ticks + 1))
+done
+[[ -s "$COMPILE_GATE" ]]
+kill -INT "$pid_a" 2>/dev/null || true
+if command -v pkill >/dev/null 2>&1; then
+    pkill -INT -P "$pid_a" 2>/dev/null || true
+fi
+wait_pid "$pid_a" || true
+pid_a=""
+rm -f "$FIXTURE_ROOT/bin/mv" "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
+[[ "$(cat "$DEST/preserve-marker")" == "still installed" ]]
+[[ -z "$(find "$HOME/Applications" -path '*/previous.app/preserve-marker' -print)" ]]
+[[ ! -s "$TEMP/early.stdout" ]]
+printf 'PASS: helper compilation finishes before the installed app is moved aside\n'
