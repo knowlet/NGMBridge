@@ -33,43 +33,75 @@ process_start() {
 
 # The previous installer published either a symlink to its pid or a directory
 # containing pid and start time. Do not remove that lock while that owner lives.
-legacy_owner_alive() {
+# One read of the lock. alive, initializing, or stale. A second read can
+# observe a different owner and must not be combined with the first.
+LEGACY_SEEN_KIND=""
+LEGACY_SEEN_PID=""
+LEGACY_SEEN_TOKEN=""
+
+LEGACY_CLASS=""
+
+legacy_owner_class() {
     local legacy="$1"
     local pid=""
     local token=""
     local actual=""
     local cmd=""
+    LEGACY_SEEN_KIND=""
+    LEGACY_SEEN_PID=""
+    LEGACY_SEEN_TOKEN=""
+    LEGACY_CLASS="absent"
     if [[ -L "$legacy" ]]; then
         pid="$(readlink "$legacy" 2>/dev/null || true)"
-        [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || return 1
-        cmd="$(LC_ALL=C ps -p "$pid" -o command= 2>/dev/null || true)"
-        [[ "$cmd" == *install-user.sh* ]]
-        return
+        LEGACY_SEEN_KIND="symlink"
+        LEGACY_SEEN_PID="$pid"
+        if [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]]; then
+            cmd="$(LC_ALL=C ps -p "$pid" -o command= 2>/dev/null || true)"
+            if [[ "$cmd" == *install-user.sh* ]]; then
+                LEGACY_CLASS="alive"
+                return 0
+            fi
+        fi
+        LEGACY_CLASS="stale"
+        return 0
     fi
     if [[ -d "$legacy" ]]; then
         pid="$(cat "$legacy/pid" 2>/dev/null || true)"
         token="$(cat "$legacy/started" 2>/dev/null || true)"
-        [[ "$pid" =~ ^[0-9]+$ && -n "$token" ]] || return 1
-        actual="$(process_start "$pid")"
-        [[ -n "$actual" && "$actual" == "$token" ]]
-        return
+        LEGACY_SEEN_KIND="dir"
+        LEGACY_SEEN_PID="$pid"
+        LEGACY_SEEN_TOKEN="$token"
+        if [[ "$pid" =~ ^[0-9]+$ && -n "$token" ]]; then
+            actual="$(process_start "$pid")"
+            if [[ -n "$actual" && "$actual" == "$token" ]]; then
+                LEGACY_CLASS="alive"
+                return 0
+            fi
+            LEGACY_CLASS="stale"
+            return 0
+        fi
+        # No pid yet, or pid written and started not finished.
+        LEGACY_CLASS="initializing"
+        return 0
     fi
-    return 1
 }
 
-# mkdir publishes pid and started as two writes. A live pid whose start
-# time is not recorded yet is that owner, not a stale lock.
-legacy_owner_initializing() {
+legacy_snapshot_changed() {
     local legacy="$1"
     local pid=""
     local token=""
-    [[ -d "$legacy" && ! -L "$legacy" ]] || return 1
-    pid="$(cat "$legacy/pid" 2>/dev/null || true)"
-    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
-    kill -0 "$pid" 2>/dev/null || return 1
-    if [[ -f "$legacy/started" ]]; then
+    if [[ "$LEGACY_SEEN_KIND" == "symlink" ]]; then
+        [[ -L "$legacy" ]] || return 0
+        pid="$(readlink "$legacy" 2>/dev/null || true)"
+        [[ "$pid" == "$LEGACY_SEEN_PID" ]] || return 0
+        return 1
+    fi
+    if [[ "$LEGACY_SEEN_KIND" == "dir" ]]; then
+        [[ -d "$legacy" && ! -L "$legacy" ]] || return 0
+        pid="$(cat "$legacy/pid" 2>/dev/null || true)"
         token="$(cat "$legacy/started" 2>/dev/null || true)"
-        [[ -z "$token" ]] || return 1
+        [[ "$pid" == "$LEGACY_SEEN_PID" && "$token" == "$LEGACY_SEEN_TOKEN" ]] || return 0
+        return 1
     fi
     return 0
 }
@@ -96,56 +128,41 @@ lock_fd() {
     return 1
 }
 
-# Publish pid and start time in one rename so an older installer never sees a
-# half-written directory and treats it as stale. Held until this install exits.
+# A pid symlink is the lock both older installers honor. ln -s fails when
+# the path exists, and mkdir fails too. A directory does not stop ln -s:
+# that command creates a symlink inside the directory and reports success.
 LEGACY_LOCK=""
-LEGACY_TOKEN=""
-
-legacy_lock_is_ours() {
-    local legacy="$1"
-    local pid=""
-    local token=""
-    [[ -d "$legacy" && ! -L "$legacy" ]] || return 1
-    pid="$(cat "$legacy/pid" 2>/dev/null || true)"
-    token="$(cat "$legacy/started" 2>/dev/null || true)"
-    [[ "$pid" == "$$" && -n "$LEGACY_TOKEN" && "$token" == "$LEGACY_TOKEN" ]]
-}
 
 publish_legacy_lock() {
     local legacy="$1"
-    local tmp=""
-    LEGACY_TOKEN="$(process_start "$$")"
-    if [[ -z "$LEGACY_TOKEN" ]]; then
-        printf 'Could not read the installer start time.\n' >&2
+    local nested=""
+    if [[ -e "$legacy" || -L "$legacy" ]]; then
         return 1
     fi
-    tmp="$(mktemp -d "$HOME/Applications/.NGMBridge-legacy.XXXXXX")" || return 1
-    printf '%s\n' "$$" > "$tmp/pid" || { rm -rf "$tmp"; return 1; }
-    printf '%s\n' "$LEGACY_TOKEN" > "$tmp/started" || { rm -rf "$tmp"; return 1; }
-    # Exclusive rename. A zero exit from mv -nT is not ownership: the source
-    # must be gone and the directory at the lock path must be this process.
-    if rename_noreplace "$tmp" "$legacy" && legacy_lock_is_ours "$legacy"; then
+    if ! ln -s "$$" "$legacy" 2>/dev/null; then
+        return 1
+    fi
+    if [[ -L "$legacy" && "$(readlink "$legacy" 2>/dev/null || true)" == "$$" ]]; then
         LEGACY_LOCK="$legacy"
         return 0
     fi
-    if [[ -e "$tmp" || -L "$tmp" ]]; then
-        rm -rf "$tmp" || true
+    nested="$legacy/$$"
+    if [[ -d "$legacy" && ! -L "$legacy" && -L "$nested" ]]; then
+        rm -f "$nested" || true
     fi
     return 1
 }
 
 release_legacy_lock() {
     local legacy="$HOME/Applications/.NGMBridge-install.lock"
-    local pid=""
-    local token=""
+    local target=""
     if [[ -z "$LEGACY_LOCK" ]]; then
         return 0
     fi
-    if [[ -d "$legacy" && ! -L "$legacy" ]]; then
-        pid="$(cat "$legacy/pid" 2>/dev/null || true)"
-        token="$(cat "$legacy/started" 2>/dev/null || true)"
-        if [[ "$pid" == "$$" && "$token" == "$LEGACY_TOKEN" ]]; then
-            rm -rf "$legacy" || true
+    if [[ -L "$legacy" ]]; then
+        target="$(readlink "$legacy" 2>/dev/null || true)"
+        if [[ "$target" == "$$" ]]; then
+            rm -f "$legacy" || true
         fi
     fi
     LEGACY_LOCK=""
@@ -182,17 +199,19 @@ acquire_lock() {
     local legacy=""
     local misses=0
     local init_waits=0
+    local class=""
     legacy="$HOME/Applications/.NGMBridge-install.lock"
-    # Reclaim or publish the legacy directory only while holding flock, so
-    # two waiters cannot delete each other's replacement. Drop flock before
-    # waiting: an older installer publishes the legacy directory and then
-    # blocks on this same flock.
+    # Reclaim or publish the legacy lock only while holding flock, so two
+    # waiters cannot delete each other's replacement. Drop flock before
+    # waiting: an older installer publishes its lock and then blocks here.
     if ! acquire_flock; then
         return 1
     fi
     while true; do
         if [[ -L "$legacy" || -d "$legacy" ]]; then
-            if legacy_owner_alive "$legacy"; then
+            legacy_owner_class "$legacy"
+            class="$LEGACY_CLASS"
+            if [[ "$class" == "alive" ]]; then
                 init_waits=0
                 release_flock_only
                 sleep 0.1
@@ -201,7 +220,7 @@ acquire_lock() {
                 fi
                 continue
             fi
-            if legacy_owner_initializing "$legacy"; then
+            if [[ "$class" == "initializing" ]]; then
                 init_waits=$((init_waits + 1))
                 if [[ "$init_waits" -ge 20 ]]; then
                     printf 'Legacy install lock ownership is indeterminate: %s\n' "$legacy" >&2
@@ -216,6 +235,9 @@ acquire_lock() {
                 continue
             fi
             init_waits=0
+            if legacy_snapshot_changed "$legacy"; then
+                continue
+            fi
             rm -rf "$legacy" || true
             if [[ -L "$legacy" || -d "$legacy" ]]; then
                 printf 'Could not remove a stale legacy install lock: %s\n' "$legacy" >&2
@@ -259,6 +281,7 @@ release_lock() {
 # Rename src onto dest. Fail, leaving src in place, when dest exists.
 # GNU mv -nT does this. macOS mv has no -T and mv -n still nests into a directory.
 RENAMER=""
+RENAME_SOURCE=""
 rename_noreplace() {
     local src="$1"
     local dest="$2"
@@ -299,17 +322,9 @@ rename_noreplace() {
 }
 
 c_source_temp() {
-    local path=""
-    if path="$(mktemp -x .c "${TMPDIR:-/tmp}/ngmbridge-rename.XXXXXX" 2>/dev/null)"; then
-        printf '%s\n' "$path"
-        return 0
-    fi
-    if path="$(mktemp --suffix=.c "${TMPDIR:-/tmp}/ngmbridge-rename.XXXXXX" 2>/dev/null)"; then
-        printf '%s\n' "$path"
-        return 0
-    fi
-    path="$(mktemp "${TMPDIR:-/tmp}/ngmbridge-rename.XXXXXX.c")" || return 1
-    printf '%s\n' "$path"
+    # Only trailing X characters are randomized. A .c suffix after them stays
+    # literal on macOS and then blocks the next install in the same directory.
+    mktemp "${TMPDIR:-/tmp}/ngmbridge-rename.XXXXXX"
 }
 
 rename_noreplace_fallback() {
@@ -327,7 +342,8 @@ rename_noreplace_fallback() {
             return 1
         fi
         RENAMER="$(mktemp "${TMPDIR:-/tmp}/ngmbridge-rename.XXXXXX")"
-        source="$(c_source_temp)" || return 1
+        RENAME_SOURCE="$(c_source_temp)" || return 1
+        source="$RENAME_SOURCE"
         cat > "$source" <<'EOF'
 #define _GNU_SOURCE
 #include <errno.h>
@@ -361,11 +377,13 @@ int main(int argc, char **argv) {
 EOF
         # Apple clang treats a suffixless file as a linker input. -x c forces C.
         if ! "$compiler" -x c -O2 -o "$RENAMER" "$source"; then
-            rm -f "$source" "$RENAMER"
+            rm -f "$RENAME_SOURCE" "$RENAMER"
+            RENAME_SOURCE=""
             RENAMER=""
             return 1
         fi
-        rm -f "$source"
+        rm -f "$RENAME_SOURCE"
+        RENAME_SOURCE=""
     fi
     "$RENAMER" "$src" "$dest"
 }
@@ -475,8 +493,6 @@ recover_orphaned_backup() {
 move_into_place() {
     local src="$1"
     local dest="$2"
-    local base=""
-    local nested=""
     local rename_status=0
     INCOMING_DIR="$(mktemp -d "$HOME/Applications/.NGMBridge-install.incoming.XXXXXX")" || return $?
     : > "$INCOMING_DIR/.ngmbridge-installer" || return $?
@@ -497,13 +513,6 @@ move_into_place() {
     # the destination already contains this leaf. That leaf is not ours.
     if [[ -e "$INCOMING" || -L "$INCOMING" ]]; then
         printf 'Destination already exists: %s\n' "$dest" >&2
-        return 1
-    fi
-    base="${INCOMING##*/}"
-    nested="$dest/$base"
-    if [[ -e "$nested" || -L "$nested" ]]; then
-        mv "$nested" "$src" || true
-        printf 'Refusing to nest the new app inside %s\n' "$dest" >&2
         return 1
     fi
     if [[ ! -e "$dest" && ! -L "$dest" ]]; then
@@ -597,6 +606,10 @@ cleanup() {
     remove_incoming
     if should_remove_staging; then
         rm -rf "$STAGING" || true
+    fi
+    if [[ -n "$RENAME_SOURCE" ]]; then
+        rm -f "$RENAME_SOURCE" || true
+        RENAME_SOURCE=""
     fi
     if [[ -n "$RENAMER" ]]; then
         rm -f "$RENAMER" || true

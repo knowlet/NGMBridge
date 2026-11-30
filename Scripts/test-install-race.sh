@@ -229,6 +229,9 @@ rm -rf "$DEST"
 find "$HOME/Applications" -maxdepth 1 -name '.NGMBridge-displaced.*' -exec rm -rf {} +
 mkdir -p "$HOME/Applications/.NGMBridge-install.orphan/previous.app"
 printf 'keep-backup\n' > "$HOME/Applications/.NGMBridge-install.orphan/previous.app/preserve-marker"
+: > "$HOME/Applications/.NGMBridge-install.orphan/.ngmbridge-installer"
+export FIXTURE_RESTORE_HIT="$TEMP/restore-hit"
+rm -f "$FIXTURE_RESTORE_HIT"
 cat > "$FIXTURE_ROOT/bin/mv" <<'STUB'
 #!/bin/bash
 set -euo pipefail
@@ -250,6 +253,7 @@ for arg in "$@"; do
 done
 if [[ "$source_path" == *'/previous.app' && "$target_path" == "$DEST" ]]; then
     mkdir -p "$DEST"
+    printf 'hit\n' > "$FIXTURE_RESTORE_HIT"
 fi
 exec /bin/mv "$@"
 STUB
@@ -258,6 +262,7 @@ keep_status=0
 bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/keep.stdout" 2> "$TEMP/keep.stderr" || keep_status=$?
 [[ "$keep_status" -eq 0 ]]
 [[ "$(cat "$TEMP/keep.stdout")" == "Installed: $DEST" ]]
+[[ -s "$FIXTURE_RESTORE_HIT" ]]
 [[ -f "$HOME/Applications/.NGMBridge-install.orphan/previous.app/preserve-marker" ]]
 [[ "$(cat "$HOME/Applications/.NGMBridge-install.orphan/previous.app/preserve-marker")" == "keep-backup" ]]
 [[ ! -e "$DEST/previous.app" ]]
@@ -377,6 +382,7 @@ printf 'PASS: recovery does not treat a colon-joined filename as an allowlisted 
 link_target="$(mktemp -d)"
 mkdir -p "$link_target/previous.app"
 printf 'linked backup\n' > "$link_target/previous.app/preserve-marker"
+: > "$link_target/.ngmbridge-installer"
 ln -s "$link_target" "$HOME/Applications/.NGMBridge-install.abcdef"
 rm -rf "$DEST"
 rm -f "$FIXTURE_OPEN_LOG"
@@ -520,14 +526,18 @@ if [[ "$reached" != 1 ]]; then
     cat "$TEMP/a.stderr" >&2 || true
     exit 1
 fi
-[[ -d "$HOME/Applications/.NGMBridge-install.lock" ]]
-[[ ! -L "$HOME/Applications/.NGMBridge-install.lock" ]]
-[[ "$(cat "$HOME/Applications/.NGMBridge-install.lock/pid")" == "$pid_a" ]]
-if mkdir "$HOME/Applications/.NGMBridge-install.lock" 2>/dev/null; then
-    printf 'legacy mkdir lock was available while the new installer held it\n' >&2
+[[ -L "$HOME/Applications/.NGMBridge-install.lock" ]]
+[[ "$(readlink "$HOME/Applications/.NGMBridge-install.lock")" == "$pid_a" ]]
+if ln -s "$$" "$HOME/Applications/.NGMBridge-install.lock" 2>/dev/null; then
+    printf 'historical ln -s acquired the legacy lock\n' >&2
     exit 1
 fi
-printf 'PASS: a new installer holds the legacy directory lock before another installer can mkdir it\n'
+if mkdir "$HOME/Applications/.NGMBridge-install.lock" 2>/dev/null; then
+    printf 'historical mkdir acquired the legacy lock\n' >&2
+    exit 1
+fi
+[[ ! -e "$HOME/Applications/.NGMBridge-install.lock/$$" ]]
+printf 'PASS: a pid symlink blocks historical ln -s and mkdir lock acquisition\n'
 bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/b.stdout" 2> "$TEMP/b.stderr" &
 pid_b=$!
 # The first installer holds flock before it publishes the legacy directory.
@@ -558,7 +568,7 @@ done
 [[ "$waited" == 1 ]]
 cp_lines="$(wc -l < "$CP_ENTERED" | tr -d '[:space:]')"
 [[ "$cp_lines" == 1 ]]
-[[ "$(cat "$HOME/Applications/.NGMBridge-install.lock/pid")" == "$pid_a" ]]
+[[ "$(readlink "$HOME/Applications/.NGMBridge-install.lock")" == "$pid_a" ]]
 kill -0 "$pid_b"
 printf 'go\n' > "$CP_RELEASE"
 status_a=0
@@ -648,32 +658,20 @@ grep -Fxq "Previous installation retained at: ${backup%/previous-marker}" "$TEMP
 }
 printf 'PASS: no-op rollback is reported and preserves the previous bundle\n'
 
-rm -f "$FIXTURE_ROOT/bin/mv"
-rm -rf "$DEST"
-rm -f "$FIXTURE_OPEN_LOG"
-cat > "$FIXTURE_ROOT/bin/mv" <<'STUB'
-#!/bin/bash
-set -euo pipefail
-if [[ "${1:-}" == "-nT" && "${2:-}" == *'/.NGMBridge-legacy.'* && "${3:-}" == *'/.NGMBridge-install.lock' ]]; then
-    if [[ ! -e "$3" && ! -L "$3" ]]; then
-        mkdir -p "$3"
-        printf '1\n' > "$3/pid"
-        printf 'not-our-start\n' > "$3/started"
-    fi
-    exit 0
-fi
-exec /bin/mv "$@"
-STUB
-chmod +x "$FIXTURE_ROOT/bin/mv"
-claim_status=0
-bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/claim.stdout" 2> "$TEMP/claim.stderr" || claim_status=$?
-[[ "$claim_status" -ne 0 ]]
-[[ ! -s "$TEMP/claim.stdout" ]]
-[[ "$(cat "$HOME/Applications/.NGMBridge-install.lock/pid")" == "1" ]]
-[[ "$(cat "$HOME/Applications/.NGMBridge-install.lock/started")" == "not-our-start" ]]
+rm -f "$FIXTURE_ROOT/bin/mv" "$FIXTURE_OPEN_LOG"
+rm -rf "$DEST" "$HOME/Applications/.NGMBridge-install.lock"
+mkdir -p "$HOME/Applications/.NGMBridge-install.lock"
+empty_status=0
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/empty.stdout" 2> "$TEMP/empty.stderr" || empty_status=$?
+[[ "$empty_status" -ne 0 ]]
+[[ ! -s "$TEMP/empty.stdout" ]]
+[[ -d "$HOME/Applications/.NGMBridge-install.lock" ]]
+[[ ! -L "$HOME/Applications/.NGMBridge-install.lock" ]]
+[[ ! -e "$HOME/Applications/.NGMBridge-install.lock/pid" ]]
 [[ ! -e "$DEST" ]]
+grep -Fq "Legacy install lock ownership is indeterminate: $HOME/Applications/.NGMBridge-install.lock" "$TEMP/empty.stderr"
 rm -rf "$HOME/Applications/.NGMBridge-install.lock"
-printf 'PASS: a skipped legacy-lock rename is not treated as ownership\n'
+printf 'PASS: an empty legacy lock directory is not deleted\n'
 
 rm -f "$FIXTURE_ROOT/bin/mv" "$FIXTURE_OPEN_LOG"
 rm -rf "$DEST"
@@ -813,3 +811,84 @@ owner_pid=""
 [[ "$(cat "$TEMP/mixed.stdout")" == "Installed: $DEST" ]]
 [[ ! -e "$HOME/Applications/.NGMBridge-install.lock" ]]
 printf 'PASS: an older installer that publishes the legacy lock before flock is not deadlocked\n'
+
+rm -rf "$DEST"
+rm -f "$FIXTURE_OPEN_LOG"
+cat > "$FIXTURE_ROOT/bin/codesign" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+app=""
+for arg in "$@"; do
+    case "$arg" in
+        -*) ;;
+        *) app="$arg" ;;
+    esac
+done
+mkdir -p "$app/NGMBridge.app"
+printf 'kept child\n' > "$app/NGMBridge.app/marker"
+STUB
+chmod +x "$FIXTURE_ROOT/bin/codesign"
+child_status=0
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/child.stdout" 2> "$TEMP/child.stderr" || child_status=$?
+[[ "$child_status" -eq 0 ]]
+[[ "$(cat "$TEMP/child.stdout")" == "Installed: $DEST" ]]
+[[ "$(cat "$DEST/NGMBridge.app/marker")" == "kept child" ]]
+[[ -f "$DEST/Contents/MacOS/NGMBridge" ]]
+cat > "$FIXTURE_ROOT/bin/codesign" <<'STUB'
+#!/bin/bash
+printf 'fixture signing diagnostic\n' >&2
+STUB
+chmod +x "$FIXTURE_ROOT/bin/codesign"
+printf 'PASS: a child named NGMBridge.app inside the published bundle is kept\n'
+
+rm -rf "$DEST" "$HOME/Applications/.NGMBridge-install.orphan"
+mkdir -p "$HOME/Applications/.NGMBridge-install.orphan/previous.app"
+printf 'source cleanup\n' > "$HOME/Applications/.NGMBridge-install.orphan/previous.app/preserve-marker"
+: > "$HOME/Applications/.NGMBridge-install.orphan/.ngmbridge-installer"
+compile_tmp="$TEMP/rename-src"
+mkdir -p "$compile_tmp"
+export COMPILE_GATE="$TEMP/compile.gate"
+rm -f "$COMPILE_GATE"
+cat > "$FIXTURE_ROOT/bin/mv" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+for arg in "$@"; do
+    case "$arg" in
+        -nT|-T)
+            printf 'mv: illegal option -- T\n' >&2
+            exit 1
+            ;;
+    esac
+done
+exec /bin/mv "$@"
+STUB
+cat > "$FIXTURE_ROOT/bin/clang" <<'STUB'
+#!/bin/bash
+printf 'compiling\n' > "$COMPILE_GATE"
+sleep 30
+STUB
+cp "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
+chmod +x "$FIXTURE_ROOT/bin/mv" "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
+export FIXTURE_BUILD_STATUS=42
+TMPDIR="$compile_tmp" bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/src.stdout" 2> "$TEMP/src.stderr" &
+pid_a=$!
+ticks=0
+while [[ ! -s "$COMPILE_GATE" && "$ticks" -lt 100 ]]; do
+    if ! kill -0 "$pid_a" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+    ticks=$((ticks + 1))
+done
+[[ -s "$COMPILE_GATE" ]]
+kill -TERM "$pid_a" 2>/dev/null || true
+if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -P "$pid_a" 2>/dev/null || true
+fi
+wait_pid "$pid_a" || true
+pid_a=""
+unset FIXTURE_BUILD_STATUS
+rm -f "$FIXTURE_ROOT/bin/mv" "$FIXTURE_ROOT/bin/clang" "$FIXTURE_ROOT/bin/cc"
+[[ -z "$(find "$compile_tmp" -name 'ngmbridge-rename*' -print)" ]]
+[[ ! -e "$compile_tmp/ngmbridge-rename.XXXXXX.c" ]]
+printf 'PASS: an interrupted rename compile removes its source file\n'
