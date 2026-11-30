@@ -448,8 +448,9 @@ fi
 "$compiler" -x c -O2 -o "$suffixless.out" "$suffixless"
 [[ -x "$suffixless.out" ]]
 rm -rf "$DEST"
-mkdir -p "$HOME/Applications/.NGMBridge-install.orphan/previous.app"
+mkdir -p "$HOME/Applications/.NGMBridge-install.orphan/previous.app/previous.app"
 printf 'compiled restore\n' > "$HOME/Applications/.NGMBridge-install.orphan/previous.app/preserve-marker"
+printf 'compiled inner\n' > "$HOME/Applications/.NGMBridge-install.orphan/previous.app/previous.app/marker"
 : > "$HOME/Applications/.NGMBridge-install.orphan/.ngmbridge-installer"
 cat > "$FIXTURE_ROOT/bin/mv" <<'STUB'
 #!/bin/bash
@@ -475,6 +476,7 @@ rm -f "$FIXTURE_ROOT/bin/mv"
 [[ -z "$(find "$compile_tmp" -name 'ngmbridge-rename.*' -print)" ]]
 [[ "$compile_status" -eq 42 ]]
 [[ "$(cat "$DEST/preserve-marker")" == "compiled restore" ]]
+[[ "$(cat "$DEST/previous.app/marker")" == "compiled inner" ]]
 [[ ! -e "$HOME/Applications/.NGMBridge-install.orphan" ]]
 printf 'PASS: exclusive rename compiles with -x c when mv -T is unavailable\n'
 
@@ -704,3 +706,110 @@ bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/nest.stdout" 2> "$TEMP/nes
 [[ ! -e "$FIXTURE_OPEN_LOG" ]]
 rm -f "$FIXTURE_ROOT/bin/mv"
 printf 'PASS: final publication does not nest into a destination that appears\n'
+
+rm -rf "$DEST" "$HOME/Applications/.NGMBridge-install.orphan"
+find "$HOME/Applications" -maxdepth 1 -name '.NGMBridge-displaced.*' -exec rm -rf {} +
+mkdir -p "$HOME/Applications/.NGMBridge-install.orphan/previous.app/previous.app"
+printf 'outer bundle\n' > "$HOME/Applications/.NGMBridge-install.orphan/previous.app/outer-marker"
+printf 'inner bundle\n' > "$HOME/Applications/.NGMBridge-install.orphan/previous.app/previous.app/marker"
+: > "$HOME/Applications/.NGMBridge-install.orphan/.ngmbridge-installer"
+rm -f "$FIXTURE_OPEN_LOG"
+export FIXTURE_BUILD_STATUS=42
+inner_status=0
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/inner.stdout" 2> "$TEMP/inner.stderr" || inner_status=$?
+unset FIXTURE_BUILD_STATUS
+[[ "$inner_status" -eq 42 ]]
+[[ "$(cat "$DEST/outer-marker")" == "outer bundle" ]]
+[[ "$(cat "$DEST/previous.app/marker")" == "inner bundle" ]]
+[[ ! -e "$HOME/Applications/.NGMBridge-install.orphan" ]]
+[[ ! -e "$FIXTURE_OPEN_LOG" ]]
+printf 'PASS: rollback keeps an entry named previous.app inside the restored bundle\n'
+
+rm -rf "$DEST" "$HOME/Applications/.NGMBridge-install.lock"
+sleep 30 &
+owner_pid=$!
+mkdir -p "$HOME/Applications/.NGMBridge-install.lock"
+printf '%s\n' "$owner_pid" > "$HOME/Applications/.NGMBridge-install.lock/pid"
+incomplete_status=0
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/incomplete.stdout" 2> "$TEMP/incomplete.stderr" || incomplete_status=$?
+[[ "$incomplete_status" -ne 0 ]]
+[[ ! -s "$TEMP/incomplete.stdout" ]]
+[[ "$(cat "$HOME/Applications/.NGMBridge-install.lock/pid")" == "$owner_pid" ]]
+[[ ! -e "$HOME/Applications/.NGMBridge-install.lock/started" ]]
+[[ ! -e "$DEST" ]]
+grep -Fq "Legacy install lock ownership is indeterminate: $HOME/Applications/.NGMBridge-install.lock" "$TEMP/incomplete.stderr"
+kill "$owner_pid" 2>/dev/null || true
+wait "$owner_pid" 2>/dev/null || true
+owner_pid=""
+rm -rf "$HOME/Applications/.NGMBridge-install.lock"
+printf 'PASS: a live legacy lock with no start time is not deleted\n'
+
+rm -rf "$DEST" "$HOME/Applications/.NGMBridge-install.lock"
+find "$HOME/Applications" -maxdepth 1 -name '.NGMBridge-install.*' -exec rm -rf {} +
+ready="$TEMP/legacy-ready"
+please="$TEMP/legacy-please-flock"
+rm -f "$ready" "$please" "$FIXTURE_OPEN_LOG"
+cat > "$TEMP/legacy-holder.sh" << 'EOF'
+#!/bin/bash
+set -euo pipefail
+legacy="$1"
+lockfile="$2"
+ready="$3"
+please="$4"
+token="$(LC_ALL=C ps -p $$ -o lstart= | tr -s '[:space:]' ' ')"
+token="${token#"${token%%[![:space:]]*}"}"
+token="${token%"${token##*[![:space:]]}"}"
+mkdir -p "$legacy"
+printf '%s\n' "$$" > "$legacy/pid"
+printf '%s\n' "$token" > "$legacy/started"
+printf ready > "$ready"
+while [[ ! -f "$please" ]]; do
+    sleep 0.05
+done
+exec 7>>"$lockfile"
+perl -e 'use Fcntl qw(:flock); open(my $fh, ">>&", 7) or die $!; flock($fh, LOCK_EX) or die $!;'
+rm -rf "$legacy"
+perl -e 'use Fcntl qw(:flock); open(my $fh, ">>&", 7) or die $!; flock($fh, LOCK_UN) or die $!;'
+EOF
+chmod +x "$TEMP/legacy-holder.sh"
+bash "$TEMP/legacy-holder.sh" \
+    "$HOME/Applications/.NGMBridge-install.lock" \
+    "$HOME/Applications/.NGMBridge-install-lock" \
+    "$ready" "$please" &
+owner_pid=$!
+ticks=0
+while [[ ! -f "$ready" && "$ticks" -lt 50 ]]; do
+    sleep 0.05
+    ticks=$((ticks + 1))
+done
+[[ -f "$ready" ]]
+[[ "$(cat "$HOME/Applications/.NGMBridge-install.lock/pid")" == "$owner_pid" ]]
+bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/mixed.stdout" 2> "$TEMP/mixed.stderr" &
+pid_a=$!
+ticks=0
+while [[ "$ticks" -lt 40 ]]; do
+    if ! kill -0 "$pid_a" 2>/dev/null; then
+        break
+    fi
+    exec 8>>"$HOME/Applications/.NGMBridge-install-lock"
+    if ! perl -e 'use Fcntl qw(:flock); open(my $fh, ">>&", 8) or exit 2; exit(flock($fh, LOCK_EX|LOCK_NB) ? 0 : 1)'; then
+        exec 8>&-
+        break
+    fi
+    perl -e 'use Fcntl qw(:flock); open(my $fh, ">>&", 8) or die $!; flock($fh, LOCK_UN) or die $!;'
+    exec 8>&-
+    sleep 0.05
+    ticks=$((ticks + 1))
+done
+exec 8>&- || true
+printf go > "$please"
+mixed_status=0
+wait_pid "$pid_a" || mixed_status=$?
+pid_a=""
+owner_status=0
+wait_pid "$owner_pid" || owner_status=$?
+owner_pid=""
+[[ "$mixed_status" -eq 0 && "$owner_status" -eq 0 ]]
+[[ "$(cat "$TEMP/mixed.stdout")" == "Installed: $DEST" ]]
+[[ ! -e "$HOME/Applications/.NGMBridge-install.lock" ]]
+printf 'PASS: an older installer that publishes the legacy lock before flock is not deadlocked\n'

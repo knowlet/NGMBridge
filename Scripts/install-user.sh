@@ -57,6 +57,23 @@ legacy_owner_alive() {
     return 1
 }
 
+# mkdir publishes pid and started as two writes. A live pid whose start
+# time is not recorded yet is that owner, not a stale lock.
+legacy_owner_initializing() {
+    local legacy="$1"
+    local pid=""
+    local token=""
+    [[ -d "$legacy" && ! -L "$legacy" ]] || return 1
+    pid="$(cat "$legacy/pid" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -f "$legacy/started" ]]; then
+        token="$(cat "$legacy/started" 2>/dev/null || true)"
+        [[ -z "$token" ]] || return 1
+    fi
+    return 0
+}
+
 lock_fd() {
     local mode="${1:-block}"
     if command -v flock >/dev/null 2>&1; then
@@ -134,12 +151,18 @@ release_legacy_lock() {
     LEGACY_LOCK=""
 }
 
-acquire_lock() {
-    local legacy=""
-    local misses=0
-    legacy="$HOME/Applications/.NGMBridge-install.lock"
-    # One atomic lock. Reclaim or publish the legacy directory only while
-    # holding it, so two waiters cannot delete each other's replacement.
+release_flock_only() {
+    if [[ "$LOCK_HELD" != 1 ]]; then
+        return 0
+    fi
+    exec 9>&- || true
+    LOCK_HELD=0
+}
+
+acquire_flock() {
+    if [[ "$LOCK_HELD" == 1 ]]; then
+        return 0
+    fi
     LOCK_FILE="$HOME/Applications/.NGMBridge-install-lock"
     if ! exec 9>>"$LOCK_FILE"; then
         return 1
@@ -152,12 +175,47 @@ acquire_lock() {
         fi
     fi
     LOCK_HELD=1
+    return 0
+}
+
+acquire_lock() {
+    local legacy=""
+    local misses=0
+    local init_waits=0
+    legacy="$HOME/Applications/.NGMBridge-install.lock"
+    # Reclaim or publish the legacy directory only while holding flock, so
+    # two waiters cannot delete each other's replacement. Drop flock before
+    # waiting: an older installer publishes the legacy directory and then
+    # blocks on this same flock.
+    if ! acquire_flock; then
+        return 1
+    fi
     while true; do
         if [[ -L "$legacy" || -d "$legacy" ]]; then
             if legacy_owner_alive "$legacy"; then
+                init_waits=0
+                release_flock_only
                 sleep 0.1
+                if ! acquire_flock; then
+                    return 1
+                fi
                 continue
             fi
+            if legacy_owner_initializing "$legacy"; then
+                init_waits=$((init_waits + 1))
+                if [[ "$init_waits" -ge 20 ]]; then
+                    printf 'Legacy install lock ownership is indeterminate: %s\n' "$legacy" >&2
+                    release_flock_only
+                    return 1
+                fi
+                release_flock_only
+                sleep 0.05
+                if ! acquire_flock; then
+                    return 1
+                fi
+                continue
+            fi
+            init_waits=0
             rm -rf "$legacy" || true
             if [[ -L "$legacy" || -d "$legacy" ]]; then
                 printf 'Could not remove a stale legacy install lock: %s\n' "$legacy" >&2
@@ -166,6 +224,7 @@ acquire_lock() {
             fi
             continue
         fi
+        init_waits=0
         if publish_legacy_lock "$legacy"; then
             return 0
         fi
@@ -205,17 +264,11 @@ rename_noreplace() {
     local dest="$2"
     local err=""
     local status=0
-    local base=""
     if err="$(mv -nT "$src" "$dest" 2>&1)"; then
-        # Some GNU mv versions return 0 when -n skips, and a plain mv nests
-        # into an existing directory. The source must be gone, and dest must
-        # be that object rather than a directory that now contains it.
+        # Some GNU mv versions return 0 when -n skips an existing destination.
+        # mv -nT and the exclusive helper both name the exact destination, so
+        # an entry inside the moved bundle is not a nested rename.
         if [[ -e "$src" || -L "$src" ]]; then
-            return 1
-        fi
-        base="${src##*/}"
-        if [[ -e "$dest/$base" || -L "$dest/$base" ]]; then
-            mv "$dest/$base" "$src" || true
             return 1
         fi
         if [[ ! -e "$dest" && ! -L "$dest" ]]; then
@@ -226,10 +279,6 @@ rename_noreplace() {
         status=$?
     fi
     if [[ ! -e "$src" && ! -L "$src" ]]; then
-        base="${src##*/}"
-        if [[ -e "$dest/$base" || -L "$dest/$base" ]]; then
-            mv "$dest/$base" "$src" || true
-        fi
         return "$status"
     fi
     case "$err" in
@@ -238,11 +287,6 @@ rename_noreplace() {
                 return 1
             fi
             if [[ -e "$src" || -L "$src" ]]; then
-                return 1
-            fi
-            base="${src##*/}"
-            if [[ -e "$dest/$base" || -L "$dest/$base" ]]; then
-                mv "$dest/$base" "$src" || true
                 return 1
             fi
             if [[ ! -e "$dest" && ! -L "$dest" ]]; then
