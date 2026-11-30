@@ -84,6 +84,16 @@ lock_fd() {
 LEGACY_LOCK=""
 LEGACY_TOKEN=""
 
+legacy_lock_is_ours() {
+    local legacy="$1"
+    local pid=""
+    local token=""
+    [[ -d "$legacy" && ! -L "$legacy" ]] || return 1
+    pid="$(cat "$legacy/pid" 2>/dev/null || true)"
+    token="$(cat "$legacy/started" 2>/dev/null || true)"
+    [[ "$pid" == "$$" && -n "$LEGACY_TOKEN" && "$token" == "$LEGACY_TOKEN" ]]
+}
+
 publish_legacy_lock() {
     local legacy="$1"
     local tmp=""
@@ -95,18 +105,13 @@ publish_legacy_lock() {
     tmp="$(mktemp -d "$HOME/Applications/.NGMBridge-legacy.XXXXXX")" || return 1
     printf '%s\n' "$$" > "$tmp/pid" || { rm -rf "$tmp"; return 1; }
     printf '%s\n' "$LEGACY_TOKEN" > "$tmp/started" || { rm -rf "$tmp"; return 1; }
-    # Use the real mv. A test stub on PATH must not block lock publication.
-    if /bin/mv -nT "$tmp" "$legacy" 2>/dev/null; then
+    # Exclusive rename. A zero exit from mv -nT is not ownership: the source
+    # must be gone and the directory at the lock path must be this process.
+    if rename_noreplace "$tmp" "$legacy" && legacy_lock_is_ours "$legacy"; then
         LEGACY_LOCK="$legacy"
         return 0
     fi
     if [[ -e "$tmp" || -L "$tmp" ]]; then
-        if [[ ! -e "$legacy" && ! -L "$legacy" ]]; then
-            if /bin/mv "$tmp" "$legacy"; then
-                LEGACY_LOCK="$legacy"
-                return 0
-            fi
-        fi
         rm -rf "$tmp" || true
     fi
     return 1
@@ -133,9 +138,22 @@ acquire_lock() {
     local legacy=""
     local misses=0
     legacy="$HOME/Applications/.NGMBridge-install.lock"
+    # One atomic lock. Reclaim or publish the legacy directory only while
+    # holding it, so two waiters cannot delete each other's replacement.
+    LOCK_FILE="$HOME/Applications/.NGMBridge-install-lock"
+    if ! exec 9>>"$LOCK_FILE"; then
+        return 1
+    fi
+    if ! lock_fd nonblock; then
+        note_lock_wait
+        if ! lock_fd block; then
+            exec 9>&- || true
+            return 1
+        fi
+    fi
+    LOCK_HELD=1
     while true; do
         if [[ -L "$legacy" || -d "$legacy" ]]; then
-            misses=0
             if legacy_owner_alive "$legacy"; then
                 sleep 0.1
                 continue
@@ -143,35 +161,22 @@ acquire_lock() {
             rm -rf "$legacy" || true
             if [[ -L "$legacy" || -d "$legacy" ]]; then
                 printf 'Could not remove a stale legacy install lock: %s\n' "$legacy" >&2
+                release_lock
                 return 1
             fi
             continue
         fi
         if publish_legacy_lock "$legacy"; then
-            break
+            return 0
         fi
         misses=$((misses + 1))
         if [[ "$misses" -ge 50 ]]; then
             printf 'Could not publish the legacy install lock.\n' >&2
+            release_lock
             return 1
         fi
         sleep 0.05
     done
-    LOCK_FILE="$HOME/Applications/.NGMBridge-install-lock"
-    if ! exec 9>>"$LOCK_FILE"; then
-        release_legacy_lock
-        return 1
-    fi
-    if ! lock_fd nonblock; then
-        note_lock_wait
-        if ! lock_fd block; then
-            exec 9>&- || true
-            release_legacy_lock
-            return 1
-        fi
-    fi
-    LOCK_HELD=1
-    return 0
 }
 
 require_lock() {
@@ -202,10 +207,21 @@ rename_noreplace() {
     local status=0
     local base=""
     if err="$(mv -nT "$src" "$dest" 2>&1)"; then
-        # Some GNU mv versions return 0 even when -n skips the rename.
-        # An existing destination is not evidence that it was restored.
-        [[ ! -e "$src" && ! -L "$src" ]]
-        return $?
+        # Some GNU mv versions return 0 when -n skips, and a plain mv nests
+        # into an existing directory. The source must be gone, and dest must
+        # be that object rather than a directory that now contains it.
+        if [[ -e "$src" || -L "$src" ]]; then
+            return 1
+        fi
+        base="${src##*/}"
+        if [[ -e "$dest/$base" || -L "$dest/$base" ]]; then
+            mv "$dest/$base" "$src" || true
+            return 1
+        fi
+        if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+            return 1
+        fi
+        return 0
     else
         status=$?
     fi
@@ -218,8 +234,21 @@ rename_noreplace() {
     fi
     case "$err" in
         *illegal\ option*|*invalid\ option*|*unrecognized\ option*)
-            rename_noreplace_fallback "$src" "$dest"
-            return $?
+            if ! rename_noreplace_fallback "$src" "$dest"; then
+                return 1
+            fi
+            if [[ -e "$src" || -L "$src" ]]; then
+                return 1
+            fi
+            base="${src##*/}"
+            if [[ -e "$dest/$base" || -L "$dest/$base" ]]; then
+                mv "$dest/$base" "$src" || true
+                return 1
+            fi
+            if [[ ! -e "$dest" && ! -L "$dest" ]]; then
+                return 1
+            fi
+            return 0
             ;;
     esac
     return "$status"
@@ -313,6 +342,25 @@ stale_lock_temp_name() {
 
 # True when every entry is an artifact this installer writes, and there is
 # at least one. Empty directories and user files are not installer temps.
+# Names are compared exactly. A colon-joined allowlist must not accept the
+# compound filename "NGMBridge.app:previous.app".
+payload_name_allowed() {
+    local base="$1"
+    local rest="$2"
+    local item=""
+    while [[ -n "$rest" ]]; do
+        item="${rest%%:*}"
+        if [[ "$item" == "$base" ]]; then
+            return 0
+        fi
+        if [[ "$rest" == "$item" ]]; then
+            return 1
+        fi
+        rest="${rest#*:}"
+    done
+    return 1
+}
+
 installer_payload_only() {
     local dir="$1"
     local allowed="$2"
@@ -325,14 +373,11 @@ installer_payload_only() {
     for entry in "$dir"/*; do
         any=1
         base="${entry##*/}"
-        case ":${allowed}:" in
-            *":${base}:"*) ;;
-            *)
-                shopt -u dotglob
-                eval "$nullglob_state"
-                return 1
-                ;;
-        esac
+        if ! payload_name_allowed "$base" "$allowed"; then
+            shopt -u dotglob
+            eval "$nullglob_state"
+            return 1
+        fi
     done
     shopt -u dotglob
     eval "$nullglob_state"
@@ -388,6 +433,7 @@ move_into_place() {
     local dest="$2"
     local base=""
     local nested=""
+    local rename_status=0
     INCOMING_DIR="$(mktemp -d "$HOME/Applications/.NGMBridge-install.incoming.XXXXXX")" || return $?
     : > "$INCOMING_DIR/.ngmbridge-installer" || return $?
     INCOMING="$INCOMING_DIR/NGMBridge.app"
@@ -397,7 +443,12 @@ move_into_place() {
         printf 'Destination already exists: %s\n' "$dest" >&2
         return 1
     fi
-    mv -n "$INCOMING" "$dest" || return $?
+    rename_status=0
+    rename_noreplace "$INCOMING" "$dest" || rename_status=$?
+    if [[ "$rename_status" -ne 0 ]]; then
+        printf 'Destination already exists: %s\n' "$dest" >&2
+        return "$rename_status"
+    fi
     # mv -n can also exit 0 on macOS while leaving the source in place when
     # the destination already contains this leaf. That leaf is not ours.
     if [[ -e "$INCOMING" || -L "$INCOMING" ]]; then
@@ -502,6 +553,10 @@ cleanup() {
     remove_incoming
     if should_remove_staging; then
         rm -rf "$STAGING" || true
+    fi
+    if [[ -n "$RENAMER" ]]; then
+        rm -f "$RENAMER" || true
+        RENAMER=""
     fi
     release_lock
     return "$status"

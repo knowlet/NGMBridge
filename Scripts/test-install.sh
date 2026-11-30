@@ -158,7 +158,11 @@ mkdir -p "$DEST"
 printf 'preserve existing install\n' > "$DEST/preserve-marker"
 cat > "$FIXTURE_ROOT/bin/mv" <<'STUB'
 #!/bin/bash
-exit 45
+set -euo pipefail
+if [[ "${1:-}" == "$DEST" && "${2:-}" == *'/previous.app' ]]; then
+    exit 45
+fi
+exec /bin/mv "$@"
 STUB
 status=0
 bash "$FIXTURE_ROOT/Scripts/install-user.sh" > "$TEMP/backup-failure.stdout" 2> "$TEMP/backup-failure.stderr" || status=$?
